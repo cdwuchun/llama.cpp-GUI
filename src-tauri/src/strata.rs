@@ -237,10 +237,12 @@ fn parse_config(path: &Path, preferred: Option<&Path>) -> Option<StrataModelEntr
     //   （用户 m00460：不再看控制器组件目录 `%LOCALAPPDATA%\Strata\components\engine`）。
     // - 绝对路径的优先级：设置页选定的引擎（`settings.strata_engine`）存在就用它并把 config 改回
     //   一致；没选过就尊重 config 里的路径；那个路径没了（升级删了旧版本目录）才跟到当前版本并写回。
-    let reference = engine.starts_with("component:");
+    // - `component:` 后面不一定是 `strata-engine`：独立形状引擎（`component:strata-inkling` 这类）
+    //   的装在 `components\shapes\<形状>\engine\<包>\`，由 [`resolve_reference`] 按 id 分派。
+    let reference = engine.starts_with(COMPONENT_PREFIX);
     let declared = PathBuf::from(&engine);
     let engine_path = if reference {
-        resolve_component(&root, ENGINE_COMPONENT_ID)
+        resolve_reference(&root, &engine)
             .map(|c| c.exe)
             .unwrap_or_else(|| declared.clone())
     } else {
@@ -250,7 +252,7 @@ fn parse_config(path: &Path, preferred: Option<&Path>) -> Option<StrataModelEntr
                 if declared.is_file() {
                     declared.clone()
                 } else {
-                    resolve_component(&root, ENGINE_COMPONENT_ID)
+                    resolve_engine_like(&root, &declared)
                         .map(|c| c.exe)
                         .unwrap_or_else(|| declared.clone())
                 }
@@ -260,9 +262,10 @@ fn parse_config(path: &Path, preferred: Option<&Path>) -> Option<StrataModelEntr
     let engine_exists = engine_path.is_file();
     let engine_version =
         component_version_at(&engine_path).or_else(|| engine_version(&engine_path));
-    // 引用是**合法形态**（现在的 config 都写 `component:strata-engine`；设置页 2026-10-25 起不再让用户选引擎），写的就是
-    // `component:strata-engine`，由控制器的组件目录决定实际版本），所以只解析、不改写；
-    // 只有绝对路径才按「设置页选定 / 声明仍在 / 跟当前版本」的规则改写。
+    // 引用是**过渡形态**：`settle_engine()` 在扫盘前就把它们展开成绝对路径（用户 m01083：
+    // 形状引擎的 `component:strata-inkling` 也一样），这里只解析、不改写，免得设置页传进来的
+    // `preferred` 与引用同时存在时来回改文件（用户 m04934）。绝对路径仍按
+    // 「设置页选定 / 声明仍在 / 跟同一个引擎的当前版本」的规则改写。
     let engine_stale = !reference && engine_path != declared;
     if engine_stale {
         // 只改 `exe` 与 `vision.exe` 的值，其余键原样保留；写失败时保留原值（下次扫描再试）。
@@ -1111,6 +1114,135 @@ pub struct EngineComponent {
 
 /// Strata 引擎组件的 id（`component:strata-engine` 里那一段）。
 const ENGINE_COMPONENT_ID: &str = "strata-engine";
+
+/// config 的 `exe` 写组件引用时的前缀（上游 `engine_component.REFERENCE_PREFIX`）。
+const COMPONENT_PREFIX: &str = "component:";
+
+/// 把 config 里的组件引用解析成真实引擎。
+///
+/// `component:strata-engine` 走通用引擎目录（[`resolve_component`]）；其余
+/// `component:strata-<形状>`（如 `strata-inkling`）是**独立形状引擎**，装在
+/// `components\shapes\<形状>\engine\<包>\`（上游 `shape_engine.root()`），
+/// 由 [`shape_engine_folders`] 找出来后再按清单里的 `id` 过滤。
+fn resolve_reference(root: &Path, reference: &str) -> Option<EngineComponent> {
+    let id = reference_component_id(reference).unwrap_or(ENGINE_COMPONENT_ID);
+    if id == ENGINE_COMPONENT_ID {
+        resolve_component(root, ENGINE_COMPONENT_ID)
+    } else {
+        resolve_component_in(&shape_engine_folders(root), id)
+    }
+}
+
+/// `component:<id>` 里的 id；不是引用形态就 `None`（上游 `engine_component.REFERENCE_PREFIX`）。
+fn reference_component_id(reference: &str) -> Option<&str> {
+    reference.strip_prefix(COMPONENT_PREFIX)
+}
+
+/// 这份 config 是不是指向「独立形状引擎」（`component:strata-inkling` 这类）。
+///
+/// 这类模型的引擎由它自己的组件决定，**不能**被设置页的「Strata 引擎版本」批量改写成
+/// `strata.exe` —— 换过去引擎直接起不来。读不出来就当作不是（保持旧行为）。
+fn config_uses_shape_engine(root: &Path, path: &Path) -> bool {
+    let Some(exe) = fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|value| value.get("exe").and_then(|v| v.as_str()).map(str::to_string))
+    else {
+        return false;
+    };
+    is_shape_engine_exe(root, &exe)
+}
+
+/// 这个 `exe` 值指向的是独立形状引擎吗？
+///
+/// 两种形态都要认：引用 `component:strata-inkling`，以及**展开后的绝对路径**
+/// `...\components\shapes\inkling2\engine\<包>\strata-inkling.exe`。引用会在扫描前被
+/// [`settle_engine`] 落成绝对路径（用户 m01083），只认引用的话「换 Strata 引擎版本」
+/// 就会把这些模型的 `exe` 改成 `strata.exe`，模型直接起不来。
+fn is_shape_engine_exe(root: &Path, exe: &str) -> bool {
+    if let Some(id) = reference_component_id(exe) {
+        return id != ENGINE_COMPONENT_ID;
+    }
+    fn normalize(path: &Path) -> String {
+        path.to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+    }
+    let exe_path = normalize(Path::new(exe));
+    let root_path = normalize(root);
+    exe_path.starts_with(&format!("{root_path}/components/shapes/"))
+        || exe_path.starts_with(&format!("{root_path}/shapes/"))
+}
+
+/// 按「这个 exe 原本是哪个引擎」重新解析：形状引擎（`strata-inkling.exe`）只在它自己的
+/// `components\shapes\<形状>\engine\` 里找，通用引擎（`strata.exe`）才看 `engine\` 那几层。
+///
+/// 引擎包是「一个版本一个目录」，升级后旧目录会被删，config 里的绝对路径于是失效；
+/// 不按 id 分派的话形状模型会被解析成 `strata.exe`（用户 m01083）。
+fn resolve_engine_like(root: &Path, declared: &Path) -> Option<EngineComponent> {
+    let stem = declared.file_stem()?.to_string_lossy().to_string();
+    if stem == "strata" {
+        resolve_component(root, ENGINE_COMPONENT_ID)
+    } else {
+        resolve_component_in(&shape_engine_folders(root), &stem)
+    }
+}
+
+/// 「模型形状」目录：`<根>\components\shapes` 与旧布局 `<根>\shapes` 两处。
+fn shapes_roots(root: &Path) -> Vec<PathBuf> {
+    [root.join("components").join("shapes"), root.join("shapes")]
+        .into_iter()
+        .filter(|dir| dir.is_dir())
+        .collect()
+}
+
+/// 本机装了引擎的模型形状名（`inkling2` / `hy4` …），按名字排序。
+///
+/// `components\shapes\<形状>\engine\<包>\` 里要有 `engine-component.json` 才算装了 ——
+/// 空目录 / 只有下载残渣不算。`strata update` 只会更新这些形状的引擎
+/// （上游 `updater.py::_shape_steps` 按 `shape_engine.installed_shapes()` 取），
+/// 所以「更新范围由用户有哪些模型决定」在 GUI 这边就是这份名字。
+pub fn installed_shapes(root: &Path) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for shapes in shapes_roots(root) {
+        for shape in subdirs(&shapes) {
+            let name = shape
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if name.is_empty() || out.contains(&name) {
+                continue;
+            }
+            if subdirs(&shape.join("engine"))
+                .iter()
+                .any(|package| is_engine_dir(package))
+            {
+                out.push(name);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 形状引擎的包目录：`<根>\components\shapes\<形状>\engine\<包>\`（`<包>` 里带 `engine-component.json`）。
+///
+/// 刻意**不并进** [`engine_folders`]：那是「Strata 引擎版本」列表的候选集，
+/// 混进 `strata-inkling` / `strata-hy4` 会让设置页出现别的引擎。
+fn shape_engine_folders(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for shapes in shapes_roots(root) {
+        for shape in subdirs(&shapes) {
+            for package in subdirs(&shape.join("engine")) {
+                if is_engine_dir(&package) {
+                    out.push(package);
+                }
+            }
+        }
+    }
+    out
+}
 
 /// 把 config 里的 `component:<id>` 解析成真正的引擎可执行文件。
 ///
@@ -1993,6 +2125,10 @@ pub fn spawn_strata(
     // Python 的 stdout 接到管道时是全缓冲的：不关掉缓冲，模型日志会一直攒在
     // 进程里，GUI 的日志页等于看不到 Strata 的输出。
     cmd.env("PYTHONUNBUFFERED", "1");
+    // `serve/server.py` 自己解析 `exe: component:<id>` 时只认这个变量或官方组件目录
+    // （`engine_component.components_dir()`）。GUI 用的是用户指定的 Strata 根，引用万一
+    // 还没被 [`settle_engine`] 展开（比如刚装完就点启动），也要能解析到形状引擎。
+    cmd.env("STRATA_COMPONENTS_DIR", &root);
     crate::winfix::hide_console(&mut cmd);
     crate::winfix::no_throttle(&mut cmd);
 
@@ -2011,6 +2147,7 @@ pub fn spawn_strata(
             retry.stdout(Stdio::piped());
             retry.stderr(Stdio::piped());
             retry.env("PYTHONUNBUFFERED", "1");
+            retry.env("STRATA_COMPONENTS_DIR", &root);
             crate::winfix::hide_console(&mut retry);
             retry
                 .spawn()
@@ -2421,6 +2558,13 @@ pub fn set_engine(root: &Path, config_file: &str, exe: &str) -> std::result::Res
     if !path.is_file() {
         return Err(format!("config 不存在：{}", path.display()));
     }
+    // 独立形状引擎的模型（Inkling-2-Mini 的 `component:strata-inkling`）只能用它自己的引擎：
+    // 换成 Strata 引擎版本会让引擎直接拒绝这类模型（用户 m00001）。
+    if config_uses_shape_engine(root, &path) {
+        return Err(format!(
+            "{config_file} 用的是独立引擎（不是 Strata 引擎），不能改引擎版本"
+        ));
+    }
     // 传进来的可能是 `component:strata-engine` 引用，不是文件路径。
     let reference = exe.starts_with("component:");
     let target = PathBuf::from(exe);
@@ -2482,6 +2626,11 @@ pub fn apply_engine(root: &Path, exe: &str) -> std::result::Result<Vec<String>, 
         if !is_config_file(name) {
             continue;
         }
+        // 独立形状引擎的模型（Inkling-2-Mini 等）不参与「换 Strata 引擎版本」：
+        // 它的 `exe` 是 `component:strata-inkling`，换成 `strata.exe` 只会让它起不来。
+        if config_uses_shape_engine(root, &path) {
+            continue;
+        }
         match set_engine(root, name, exe) {
             Ok(()) => changed.push(name.to_string()),
             Err(e) => failed.push(format!("{name}：{e}")),
@@ -2501,12 +2650,13 @@ pub fn apply_engine(root: &Path, exe: &str) -> std::result::Result<Vec<String>, 
 /// `<Strata 根>\engine\<版本>`。手动解压的布局里官方组件目录是空的，server.py 会直接
 /// 报「No engine for this PC was found」并拒绝启动（用户 m04159）。
 ///
+/// **落盘一律是绝对路径**（用户 m04888 / m01083）：通用引擎的 `component:strata-engine`
+/// 与形状引擎的 `component:strata-inkling` 都在这里展开，由 [`resolve_reference`] 按 id
+/// 分派（形状的在 `components\shapes\<形状>\engine\<包>\`）。展开只是「这次扫描顺手改文件」，
+/// 引擎升级后新目录出现、旧目录消失，[`parse_config`] 再按同一个引擎 id 跟到新版本。
+///
 /// 幂等：没有引用时什么都不做；返回被改写的 config 个数。
 pub fn settle_engine(root: &Path) -> usize {
-    let Some(component) = resolve_component(root, ENGINE_COMPONENT_ID) else {
-        return 0;
-    };
-    let target = component.exe.to_string_lossy().to_string();
     let Ok(read_dir) = fs::read_dir(configs_dir(root)) else {
         return 0;
     };
@@ -2528,30 +2678,58 @@ pub fn settle_engine(root: &Path) -> usize {
         let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
             continue;
         };
-        let referenced = |target: &serde_json::Value| {
-            target
-                .as_str()
-                .map(|text| text.starts_with("component:"))
-                .unwrap_or(false)
-        };
-        let has_reference = referenced(value.get("exe").unwrap_or(&serde_json::Value::Null))
-            || value
-                .get("vision")
-                .and_then(|vision| vision.get("exe"))
-                .map(referenced)
-                .unwrap_or(false);
-        if !has_reference {
-            continue;
-        }
-        if set_engine(root, name, &target).is_ok() {
-            // `rewrite_config_strings` 每条替换只改**首个**命中，而 `exe` 与 `vision.exe`
-            // 可能写着同一个引用（切换模型前先看过 config 的都会这么写）。所以再跑一次：
-            // 第一次已把 `exe` 换成路径，第二遍剩下的引用就轮到 `vision.exe` 了。
-            let _ = set_engine(root, name, &target);
+        if expand_reference(root, &path, &value) {
             fixed += 1;
         }
     }
     fixed
+}
+
+/// 把一份 config 里的引擎引用展开成绝对路径；返回是否真的改了文件。
+///
+/// `exe` 与 `vision.exe` 分别解析：两者可能指向同一份组件（上游就是这么写的），
+/// 也可能一个通用、一个形状。`rewrite_config_strings` 每条替换只改**首个**命中，
+/// 所以所有替换一起交给它（`exe` 先入列表）。
+fn expand_reference(root: &Path, path: &Path, value: &serde_json::Value) -> bool {
+    let Some(raw) = value.get("exe").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    if reference_component_id(raw).is_none() {
+        return false;
+    }
+    let Some(component) = resolve_reference(root, raw) else {
+        return false;
+    };
+    let next = component.exe.to_string_lossy().to_string();
+    let mut edits = engine_edits(value, raw, &next, &component.exe);
+    if let Some(vision) = value
+        .get("vision")
+        .and_then(|v| v.get("exe"))
+        .and_then(|v| v.as_str())
+    {
+        if reference_component_id(vision).is_some() && !edits.iter().any(|(a, _)| a == vision) {
+            if let Some(resolved) = resolve_reference(root, vision) {
+                let target = resolved.exe.to_string_lossy().to_string();
+                if target != vision {
+                    edits.push((vision.to_string(), target));
+                }
+            }
+        }
+    }
+    if edits.is_empty() {
+        return false;
+    }
+    let refs: Vec<(&str, &str)> = edits.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+    if rewrite_config_strings(path, &refs).is_err() {
+        return false;
+    }
+    if let Some(hub) = crate::logs::global() {
+        hub.push(
+            "system",
+            format!("[gui] {} 的引擎引用已展开为 {}", path.display(), next),
+        );
+    }
+    true
 }
 
 /// 写 config（参数编辑 L2 用），落实 §8.6 的 W1-W8 安全规则。
@@ -3156,6 +3334,56 @@ pub struct StrataEngineState {
     pub pinned: Option<String>,
     pub usable: bool,
     pub update_notice: Option<String>,
+    /// 按模型形状装的独立引擎（用户 m02945：不同模型对应的引擎不一样）。
+    ///
+    /// 通用引擎 `strata-engine` 只跑 Qwen/Swift/Coder/Gyro 那一类；Inkling-2-Mini 走
+    /// `strata-inkling`，Hy4-Flash 走 `strata-hy4` —— 它们各自装在自己的形状目录里
+    /// （`<根>\components\shapes\<shape>\engine\<版本>-<平台>-<后端>`），版本可以跟通用
+    /// 引擎不同，所以设置页要按模型分开显示。控制端只在装了形状引擎时才带这个键。
+    pub shapes: Vec<StrataShapeEngine>,
+}
+
+/// 某个模型形状专用的引擎组件（控制端 `shape_engine.status()` 的一行）。
+#[derive(Debug, Clone, Serialize)]
+pub struct StrataShapeEngine {
+    /// 形状名，如 `inkling2`（控制端的形状标识，不是模型名）
+    pub shape: String,
+    /// 组件 id，如 `strata-inkling`
+    pub component: Option<String>,
+    /// 组件版本（`engine-component.json` 的 `version`）；没装时为空
+    pub version: Option<String>,
+    /// 引擎可执行文件
+    pub exe: Option<String>,
+    /// 这份形状引擎能不能用；缺文件时为 false，原因在 `notice`
+    pub usable: bool,
+    pub notice: Option<String>,
+}
+
+/// 把 `strata components engine --output json` 里的 `shapes` 解析成一行一个形状引擎。
+fn shape_engines(value: &serde_json::Value) -> Vec<StrataShapeEngine> {
+    let text = |source: Option<&serde_json::Value>, key: &str| {
+        source
+            .and_then(|item| item.get(key))
+            .and_then(|item| item.as_str())
+            .map(|text| text.to_string())
+    };
+    let Some(rows) = value.get("shapes").and_then(|item| item.as_array()) else {
+        return Vec::new();
+    };
+    rows.iter()
+        .filter_map(|row| {
+            let shape = row.get("shape").and_then(|item| item.as_str())?.to_string();
+            let engine = row.get("engine");
+            Some(StrataShapeEngine {
+                shape,
+                component: text(Some(row), "component"),
+                version: text(engine, "version"),
+                exe: text(engine, "exe"),
+                usable: row.get("usable").and_then(|item| item.as_bool()).unwrap_or(false),
+                notice: text(Some(row), "notice"),
+            })
+        })
+        .collect()
 }
 
 /// 起一次控制端 python 跑 `strata.py components …`，返回解析后的 JSON。
@@ -3257,6 +3485,7 @@ pub fn engine_state() -> Result<StrataEngineState> {
         pinned: text(Some(&value), "pinned"),
         usable: value.get("usable").and_then(|item| item.as_bool()).unwrap_or(false),
         update_notice: text(Some(&value), "update_notice"),
+        shapes: shape_engines(&value),
     })
 }
 
@@ -3933,6 +4162,232 @@ mod tests {
         );
         fs::write(folder.join("engine-component.json"), manifest).unwrap();
         fs::write(folder.join(exe), b"").unwrap();
+    }
+
+    /// 形状引擎包：`<dir>/<版本>-<平台>-cuda/`，清单 id 是 `strata-inkling` 这类独立组件。
+    fn put_shape_component(dir: &Path, id: &str, version: &str, exe: &str) {
+        let folder = dir.join(format!("{version}-{}-cuda", host_platform()));
+        fs::create_dir_all(&folder).unwrap();
+        let manifest = format!(
+            r#"{{"schema_version":2,"id":"{id}","version":"{version}","platform":"{}","entrypoint":"{exe}"}}"#,
+            host_platform()
+        );
+        fs::write(folder.join("engine-component.json"), manifest).unwrap();
+        fs::write(folder.join(exe), b"").unwrap();
+    }
+
+    #[test]
+    fn shape_engine_reference_resolves_to_the_shape_component() {
+        // 上游 v0.2.19 起 Inkling-2-Mini 的 config 写 `exe: component:strata-inkling`，
+        // 引擎在 `components\shapes\inkling2\engine\<包>\`（不是 `components\engine`）
+        let root = std::env::temp_dir().join(format!("llamacpp-gui-shape-engine-{}", now_ms()));
+        let _ = fs::remove_dir_all(&root);
+        let exe = if cfg!(windows) { "strata-inkling.exe" } else { "strata-inkling" };
+        let dir = root.join("components").join("shapes").join("inkling2").join("engine");
+        put_shape_component(&dir, "strata-inkling", "0.2.23", exe);
+
+        let found = resolve_reference(&root, "component:strata-inkling").expect("形状引擎要解析得到");
+        assert_eq!(found.exe, dir.join(format!("0.2.23-{}-cuda", host_platform())).join(exe));
+        // 引用的是普通引擎时不能被形状引擎抢走
+        assert!(resolve_reference(&root, "component:strata-engine").is_none());
+        // 形状引擎不进「Strata 引擎版本」列表
+        assert!(list_engines_with(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 用户 m01083：`exe: component:strata-inkling` 要落成绝对路径。
+    #[test]
+    fn settle_engine_expands_the_shape_engine_reference() {
+        let root = std::env::temp_dir().join(format!("llamacpp-gui-settle-shape-{}", now_ms()));
+        let _ = fs::remove_dir_all(&root);
+        let exe = if cfg!(windows) { "strata-inkling.exe" } else { "strata-inkling" };
+        let packages = root
+            .join("components")
+            .join("shapes")
+            .join("inkling2")
+            .join("engine");
+        put_shape_component(&packages, "strata-inkling", "0.2.23", exe);
+
+        let configs = configs_dir(&root);
+        fs::create_dir_all(&configs).unwrap();
+        let name = "strata-inkling-inkling-2-mini-sq-20.json";
+        fs::write(
+            configs.join(name),
+            serde_json::json!({
+                "exe": "component:strata-inkling",
+                "args": ["--native", "m.strata"],
+                "model_name": "inkling-2-mini-sq-20"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert_eq!(settle_engine(&root), 1, "形状引擎的引用也要展开");
+        let expected = resolve_reference(&root, "component:strata-inkling")
+            .expect("形状引擎要解析得到")
+            .exe;
+        let raw = fs::read_to_string(configs.join(name)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["exe"].as_str().unwrap(), expected.to_string_lossy());
+        assert_eq!(settle_engine(&root), 0, "第二次不该再动");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 形状模型的 config 展开成绝对路径之后，仍然不能被「换 Strata 引擎版本」改掉 ——
+    /// 换成 `strata.exe` 那个模型直接起不来（用户 m01083）。
+    #[test]
+    fn expanded_shape_engine_configs_are_not_switched_to_the_strata_engine() {
+        let root = std::env::temp_dir().join(format!("llamacpp-gui-shape-switch-{}", now_ms()));
+        let _ = fs::remove_dir_all(&root);
+        let general = if cfg!(windows) { "strata.exe" } else { "strata" };
+        put_component(&root.join("engine"), "0.1.54", &host_platform(), general);
+        let shape_exe = if cfg!(windows) { "strata-inkling.exe" } else { "strata-inkling" };
+        let packages = root
+            .join("components")
+            .join("shapes")
+            .join("inkling2")
+            .join("engine");
+        put_shape_component(&packages, "strata-inkling", "0.2.23", shape_exe);
+        let shape_path = packages
+            .join(format!("0.2.23-{}-cuda", host_platform()))
+            .join(shape_exe);
+
+        let configs = configs_dir(&root);
+        fs::create_dir_all(&configs).unwrap();
+        let name = "strata-inkling-inkling-2-mini-sq-15.json";
+        fs::write(
+            configs.join(name),
+            serde_json::json!({
+                "exe": shape_path.to_string_lossy(),
+                "args": ["--native", "m.strata"],
+                "model_name": "inkling-2-mini-sq-15"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        assert!(
+            config_uses_shape_engine(&root, &configs.join(name)),
+            "展开后的绝对路径也要认成形状引擎"
+        );
+        let general_exe = resolve_component(&root, "strata-engine").unwrap().exe;
+        assert!(
+            set_engine(&root, name, &general_exe.to_string_lossy()).is_err(),
+            "形状模型不能单独改引擎版本"
+        );
+        assert_eq!(
+            apply_engine(&root, &general_exe.to_string_lossy()).unwrap(),
+            Vec::<String>::new(),
+            "批量换引擎要跳过形状模型"
+        );
+        let raw = fs::read_to_string(configs.join(name)).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            value["exe"].as_str().unwrap(),
+            shape_path.to_string_lossy(),
+            "形状模型的 exe 被改了：{raw}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 引擎升级换了包目录：形状模型按同一个引擎 id 跟到新版本，并写回 config，
+    /// 不能退回通用引擎 `strata.exe`。
+    #[test]
+    fn stale_shape_engine_path_follows_the_new_version() {
+        let root = std::env::temp_dir().join(format!("llamacpp-gui-shape-stale-{}", now_ms()));
+        let _ = fs::remove_dir_all(&root);
+        let exe = if cfg!(windows) { "strata-inkling.exe" } else { "strata-inkling" };
+        let packages = root
+            .join("components")
+            .join("shapes")
+            .join("inkling2")
+            .join("engine");
+        put_shape_component(&packages, "strata-inkling", "0.2.23", exe);
+        let stale = packages
+            .join(format!("0.2.22-{}-cuda", host_platform()))
+            .join(exe);
+        let config = root.join("strata-inkling-inkling-2-mini-sq-10.json");
+        fs::write(
+            &config,
+            serde_json::json!({
+                "exe": stale.to_string_lossy(),
+                "args": ["--native", "m.strata"],
+                "model_name": "inkling-2-mini-sq-10"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let entry = parse_config(&config, None).expect("config 要能解析");
+        let expected = resolve_reference(&root, "component:strata-inkling")
+            .expect("形状引擎要解析得到")
+            .exe;
+        assert_eq!(
+            entry.engine, expected,
+            "要跟到同一个形状引擎的新版本，不能落到 strata.exe"
+        );
+        assert!(entry.engine_exists);
+        let raw = fs::read_to_string(&config).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            value["exe"].as_str().unwrap(),
+            expected.to_string_lossy(),
+            "config 没写回新路径：{raw}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shape_engines_are_read_from_the_controller_report() {
+        // 用户 m02945：不同模型对应的引擎不一样，设置页要按模型分开显示。
+        // 数据源是控制端 `strata components engine --output json` 的 `shapes`（shape_engine.status()）
+        let report = serde_json::json!({
+            "schema_version": 1,
+            "ok": true,
+            "usable": true,
+            "shapes": [
+                {
+                    "shape": "inkling2",
+                    "component": "strata-inkling",
+                    "installed": [],
+                    "usable": true,
+                    "engine": {"id": "strata-inkling", "version": "0.2.23", "exe": "C:\\s\\strata-inkling.exe"},
+                },
+                {"shape": "hy4", "component": "strata-hy4", "installed": [], "usable": false, "engine": null,
+                 "notice": "no engine for this PC"},
+            ],
+        });
+        let rows = shape_engines(&report);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].shape, "inkling2");
+        assert_eq!(rows[0].component.as_deref(), Some("strata-inkling"));
+        assert_eq!(rows[0].version.as_deref(), Some("0.2.23"));
+        assert_eq!(rows[0].exe.as_deref(), Some("C:\\s\\strata-inkling.exe"));
+        assert!(rows[0].usable);
+        assert_eq!(rows[1].component.as_deref(), Some("strata-hy4"));
+        assert!(!rows[1].usable, "缺引擎包时 unusable 要如实传出来");
+        assert!(rows[1].version.is_none());
+        assert_eq!(rows[1].notice.as_deref(), Some("no engine for this PC"));
+        // 没装形状引擎的控制端根本不带 `shapes` 键：空列表，不能当解析失败
+        assert!(shape_engines(&serde_json::json!({"usable": true})).is_empty());
+    }
+
+    #[test]
+    fn installed_shapes_lists_only_shapes_with_an_engine() {
+        // 用户 m02945：更新范围按「本机有哪些模型」决定 —— 判据就是形状目录里有没有装好引擎
+        let root = std::env::temp_dir().join(format!("llamacpp-gui-installed-shapes-{}", now_ms()));
+        let _ = fs::remove_dir_all(&root);
+        let exe = if cfg!(windows) { "strata-inkling.exe" } else { "strata-inkling" };
+        let shapes = root.join("components").join("shapes");
+        put_shape_component(&shapes.join("inkling2").join("engine"), "strata-inkling", "0.2.23", exe);
+        // 只有空目录 / 下载残渣的形状不算装了引擎
+        fs::create_dir_all(shapes.join("hy4").join("engine").join("residue")).unwrap();
+        assert_eq!(installed_shapes(&root), vec!["inkling2".to_string()]);
+        // 一个都没有时是空列表（控制端在这种机器上不会碰形状引擎）
+        let bare = std::env::temp_dir().join(format!("llamacpp-gui-no-shapes-{}", now_ms()));
+        let _ = fs::remove_dir_all(&bare);
+        assert!(installed_shapes(&bare).is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -257,11 +257,14 @@ fn write_cache(path: &Path, snapshot: &CatalogSnapshot) {
     }
 }
 
-/// 一次读完 `MODELS` / `OWN_PATH_FAMILIES` / `MULTI_FILE_FAMILIES`。
+/// 一次读完 `MODELS` / `OWN_PATH_FAMILIES` / `MULTI_FILE_FAMILIES` / `INKLING_FAMILIES`。
 ///
 /// 只 `import`，不跑 `main()`（`setup.py` 有 `if __name__ == "__main__"` 守卫）。
-/// 三张表的结构不一样：`MODELS` 是 `{量化: {families, ram_gb, download_gb}}`，
-/// 另两张是 `{家族: {models: {量化: {...}}}}`，所以展开方式分开写。
+/// 两类结构：`MODELS` 是 `{量化: {families, ram_gb, download_gb}}`，
+/// 另三张是 `{家族: {models: {量化: {...}}}}`，所以展开方式分开写。
+/// `INKLING_FAMILIES`（0.2.19+）是独立引擎 `strata-inkling` 的家族表，`models` 里只有
+/// `ram_gb` / `format`，没有 `download_gb`（体积在 `inkling_fit.BUILDS`），所以 `downloadGb` 为 None。
+/// `legacy_models` 不算：那些档官方只认不下，不该当参考值喂给页面。
 fn read_tables(python: &Path, cwd: &Path) -> Result<Vec<CatalogQuant>, String> {
     const SCRIPT: &str = r#"
 import json, setup
@@ -280,7 +283,7 @@ for quant, meta in (getattr(setup, "MODELS", {}) or {}).items():
     for family in meta.get("families") or ("qwen", "swift"):
         add(family, quant, meta)
 
-for name in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES"):
+for name in ("OWN_PATH_FAMILIES", "MULTI_FILE_FAMILIES", "INKLING_FAMILIES"):
     for family, info in (getattr(setup, name, {}) or {}).items():
         for quant, meta in ((info or {}).get("models") or {}).items():
             add(family, quant, meta)
@@ -560,7 +563,16 @@ fn drain<R: Read>(mut reader: R, snapshot: Arc<Mutex<DownloadSnapshot>>, hub: Ar
 /// 一行输出 → 进度 / 阶段 / 尾部日志。
 fn consume(snapshot: &Arc<Mutex<DownloadSnapshot>>, hub: &Arc<LogHub>, text: &str) {
     let Ok(mut snap) = snapshot.lock() else { return };
-    let mut progressed = false;
+    let progressed = absorb_line(&mut snap, text);
+    drop(snap);
+    // 进度行每 2 秒一条，进 GUI 日志会刷屏：只有非进度行才记。
+    if !progressed {
+        hub.push("strata-setup", text.to_string());
+    }
+}
+
+/// 把一行安装器输出并进快照（不碰 GUI 日志）；返回这一行是不是进度行。
+fn absorb_line(snap: &mut DownloadSnapshot, text: &str) -> bool {
     if let Some(caps) = progress_re().captures(text) {
         if let (Ok(have), Ok(total), Ok(pct)) = (
             caps["have"].parse::<f64>(),
@@ -572,44 +584,60 @@ fn consume(snapshot: &Arc<Mutex<DownloadSnapshot>>, hub: &Arc<LogHub>, text: &st
             snap.total_bytes = total * 1e9;
             snap.percent = pct;
             snap.phase = "download".into();
-            snap.message = format!("正在下载 {} · {have:.1} / {total:.1} GB（{}%）", snap.label, pct.round() as i64);
-            progressed = true;
+            snap.message = format!(
+                "正在下载 {} · {have:.1} / {total:.1} GB（{}%）",
+                snap.label,
+                pct.round() as i64
+            );
+            return true;
         }
     }
-    if !progressed {
-        let lower = text.to_ascii_lowercase();
-        // 阶段：只认几个稳定的标题行，其余当普通日志。
-        if lower.contains("checking your pc") {
-            snap.phase = "check".into();
-            snap.message = "正在检查本机（显卡 / 内存 / 磁盘）…".into();
-        } else if lower.contains("downloading") || lower.contains("download ") {
-            if snap.phase != "download" {
-                snap.phase = "download".into();
+    let lower = text.to_ascii_lowercase();
+    // 阶段：只认几个稳定的标题行，其余当普通日志。阶段行自带中文说明，
+    // 别再让原始英文行盖掉它 —— 界面显示的就是 message。
+    let phase_line = if lower.contains("checking your pc") {
+        Some(("check", "正在检查本机（显卡 / 内存 / 磁盘）…"))
+    } else if lower.contains("downloading") || lower.contains("download ") {
+        Some(("download", ""))
+    } else if lower.contains("pack") && lower.contains("shard") {
+        Some(("pack", "正在打包权重…"))
+    } else if lower.contains("engine")
+        && (lower.contains("install") || lower.contains("build") || lower.contains("inkling"))
+    {
+        // 分模型引擎：上游把引擎放在模型之前装（`step(4, "the Inkling-2-Mini engine")`），
+        // 这一行只有形状名 + engine，既没有 install 也没有 build。
+        Some((
+            "engine",
+            "正在装模型专用引擎（strata-inkling 一类，装完才开始下模型）…",
+        ))
+    } else if lower.contains("strata-") && lower.contains(".json") {
+        Some(("config", "正在生成模型配置…"))
+    } else {
+        None
+    };
+    match phase_line {
+        Some((phase, note)) => {
+            let changed = snap.phase != phase;
+            snap.phase = phase.into();
+            if !note.is_empty() {
+                snap.message = note.into();
+            } else if changed {
+                // 下载标题行：原文留着，看得出正在取哪个文件；百分比要等第一行进度。
                 snap.message = text.trim().to_string();
             }
-        } else if lower.contains("pack") && lower.contains("shard") {
-            snap.phase = "pack".into();
-            snap.message = "正在打包权重…".into();
-        } else if lower.contains("engine") && (lower.contains("install") || lower.contains("build")) {
-            snap.phase = "engine".into();
-            snap.message = text.trim().to_string();
-        } else if lower.contains("strata-") && lower.contains(".json") {
-            snap.phase = "config".into();
-            snap.message = "正在生成模型配置…".into();
         }
-        if snap.phase != "download" {
-            snap.message = text.trim().to_string();
+        // 普通日志行：下载中不覆盖进度文案，其它阶段留最后一行，看得出卡在哪一步。
+        None => {
+            if snap.phase != "download" {
+                snap.message = text.trim().to_string();
+            }
         }
     }
     snap.log_tail.push(text.to_string());
     while snap.log_tail.len() > LOG_TAIL_CAP {
         snap.log_tail.remove(0);
     }
-    drop(snap);
-    // 进度行每 2 秒一条，进 GUI 日志会刷屏：只有非进度行才记。
-    if !progressed {
-        hub.push("strata-setup", text.to_string());
-    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1154,6 +1182,40 @@ mod tests {
     fn shard_suffix_is_stripped() {
         assert_eq!(shard_base("Qwen3.8-IQ3_XXS-00001-of-00003"), "Qwen3.8-IQ3_XXS");
         assert_eq!(shard_base("plain-name"), "plain-name");
+    }
+
+    #[test]
+    fn engine_step_is_recognized_before_the_first_progress_line() {
+        // Inkling 这类分模型引擎：上游先装引擎（`step(4, "the Inkling-2-Mini engine")`），
+        // 这一行进的是 engine 阶段、没有百分比；界面据此显示不确定进度条。
+        let mut snap = DownloadSnapshot::default();
+        assert!(!absorb_line(&mut snap, "[4/7] the Inkling-2-Mini engine"));
+        assert_eq!(snap.phase, "engine");
+        assert_eq!(snap.percent, 0.0);
+        assert!(
+            snap.message.contains("模型专用引擎"),
+            "阶段说明不该被英文原文覆盖：{}",
+            snap.message
+        );
+    }
+
+    #[test]
+    fn progress_lines_take_over_from_the_engine_phase() {
+        let mut snap = DownloadSnapshot::default();
+        absorb_line(&mut snap, "[4/7] the Inkling-2-Mini engine");
+        absorb_line(&mut snap, "  step 5 downloading Inkling-2-Mini SQ-20");
+        assert_eq!(snap.phase, "download");
+        assert_eq!(snap.percent, 0.0);
+        // 第一行进度可能还是 0%：由界面按 percent<=0 走不确定态。
+        absorb_line(&mut snap, "  Inkling-2-Mini-SQv2-20:  0.10 / 19.37 GB (0%)");
+        assert_eq!(snap.phase, "download");
+        assert_eq!(snap.percent, 0.0);
+        absorb_line(&mut snap, "  Inkling-2-Mini-SQv2-20:  9.00 / 19.37 GB (46%)");
+        assert_eq!(snap.percent, 46.0);
+        assert!(snap.message.contains("正在下载"));
+        // 下载中夹进来的普通日志不许盖掉进度文案。
+        absorb_line(&mut snap, "warning: the mirror answered slowly");
+        assert!(snap.message.contains("正在下载"), "收到：{}", snap.message);
     }
 
     #[test]

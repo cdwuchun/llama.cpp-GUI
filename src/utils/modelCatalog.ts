@@ -20,7 +20,12 @@ export type CatalogFamily =
   | "qwen36"
   | "gyro"
   | "nvfp4"
-  | "deepseek41";
+  | "deepseek41"
+  /**
+   * 官方家族名就是 `inkling-2-mini`（`terminal/strata_control/inkling_family.py` 的 `FAMILY`），
+   * 拼成别名会让后端 `applyControlCatalog` 对不上控制端读出来的行。
+   */
+  | "inkling-2-mini";
 
 export interface CatalogQuantInfo {
   /** 官方给的下载量 GB（10^9 字节） */
@@ -51,6 +56,12 @@ export interface CatalogQuantInfo {
    * 界面上要标成「含显存」而不是「参考 RAM」。
    */
   memTotal?: boolean;
+  /**
+   * 这一档要求的最低**发布线**（Strata tag），用于「同家族里后加的档位」：
+   * Inkling 的 UD-Q4_K_XL 是 0.2.20 才有的、GSQ-RCO-IQ3_S 是 0.2.23 才有的，
+   * 家族级 `minRelease` 只能表达「这个家族最早哪版能装」。
+   */
+  minRelease?: string;
 }
 
 export interface CatalogModel {
@@ -67,6 +78,13 @@ export interface CatalogModel {
   minRelease?: string;
   /** 固定启动上下文（安装器不接受别的值），此时页面不显示上下文输入 */
   fixedContext?: number;
+  /**
+   * 这一族可用上下文档位（安装器 `inkling_family.CONTEXTS` 这类家族自有列表）。
+   * 给了就只用它渲染快捷档，没给才用页面那套 `DOWNLOAD_CONTEXT_PRESETS`。
+   */
+  contextPresets?: number[];
+  /** 家族默认上下文（安装器 `inkling_family.DEFAULT_CONTEXT`），没给就用页面第一档 */
+  defaultContext?: number;
   quantInfo: Record<string, CatalogQuantInfo>;
 }
 
@@ -220,6 +238,33 @@ export const MODEL_CATALOG: CatalogModel[] = [
       "NVFP4-QAD": { downloadGB: 102.2, ramGB: 80, weightsGB: 80, nvidiaOnly: true, minEngine: "0.1.45" },
     },
   },
+  {
+    // terminal/setup.py v0.2.23 的 `INKLING_FAMILIES`：第三张独立表（不是 MODELS / OWN_PATH_FAMILIES），
+    // 键名来自 `inkling_family.FAMILY` = "inkling-2-mini"，`--model` 用下面五个 build 名。
+    // Thinking Machines 的循环专家模型（24 层权重中间 12 层跑 3 遍），跑在**独立引擎组件** `strata-inkling`
+    // 上，所以没有 minEngine（基准引擎号管不到它）；家族 0.2.19 起可装，两个 GGUF 档是后加的。
+    // 体积取 `inkling_fit.BUILDS[*].footprint_gb`（= 文件 GB），下载量再加 DFlash 2 草稿器 0.55 GB
+    // （官方口径：每个 build 都要下模型文件 + Vision 分片 0.64 GB + dflash2.safetensors 0.55 GB；
+    // 图像那份由页面「启用图像支持」的 +1 GB 覆盖）。ram_gb 取安装器 `ceil(footprint_gb)`。
+    id: "inkling",
+    family: "inkling-2-mini",
+    name: "Inkling-2-Mini",
+    quants: ["SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S", "UD-Q4_K_XL"],
+    images: true,
+    source: "https://github.com/Niko1221/Strata/blob/v0.2.23/terminal/strata_control/inkling_family.py",
+    snapshotDate: "2026-11-26",
+    minRelease: "0.2.19",
+    // inkling_family.CONTEXTS：默认 32K，最高 256K（页面那套 384K/512K/1M 它会拒）
+    contextPresets: [8192, 32768, 65536, 131072, 262144],
+    defaultContext: 32768,
+    quantInfo: {
+      "SQ-20": { downloadGB: 19.9, ramGB: 20, weightsGB: 19.4 },
+      "SQ-15": { downloadGB: 14.9, ramGB: 15, weightsGB: 14.3 },
+      "SQ-10": { downloadGB: 11.0, ramGB: 11, weightsGB: 10.5 },
+      "GSQ-RCO-IQ3_S": { downloadGB: 12.0, ramGB: 12, weightsGB: 11.4, minRelease: "0.2.23" },
+      "UD-Q4_K_XL": { downloadGB: 18.2, ramGB: 18, weightsGB: 17.6, minRelease: "0.2.20" },
+    },
+  },
 ];
 
 /** 官方 setup.py 的 DISK_HEADROOM_GB（deepseek41）：低于 下载量 + 6 GB 安装器会警告 */
@@ -329,6 +374,23 @@ export function catalogQuantEngineGate(
   return { minEngine, ok: versionAtLeast(runtimeVersion, minEngine) };
 }
 
+/**
+ * 单个量化的发布线门禁：null = 这一档没有额外要求。
+ *
+ * 家族里后加的档位（Inkling 的 UD-Q4_K_XL / GSQ-RCO-IQ3_S）在老安装器上会直接
+ * 「no longer offered / unknown model」失败，所以按档位再挡一次。
+ */
+export function catalogQuantReleaseGate(
+  family: string,
+  quant: string,
+  releaseVersion?: string | null,
+): { minRelease: string; ok: boolean } | null {
+  const model = MODEL_CATALOG.find((entry) => entry.family === family);
+  const minRelease = model?.quantInfo[quant]?.minRelease;
+  if (!minRelease) return null;
+  return { minRelease, ok: versionAtLeast(releaseVersion, minRelease) };
+}
+
 // ---------------------------------------------------------------------------
 // 页面用的常量与文案（照搬上游 ModelDownloadPage 的取值）
 // ---------------------------------------------------------------------------
@@ -359,6 +421,8 @@ export function familyDescription(family: string): string {
       return "NVFP4 4 位权重打包版：仅 NVIDIA 显卡（引擎 0.1.44+）";
     case "deepseek41":
       return "284B 大模型，专家权重放内存或读盘，独立引擎（Strata 0.2.5+，仅文本 8K）";
+    case "inkling-2-mini":
+      return "Thinking Machines 的多模态循环专家模型：独立引擎 strata-inkling，五档 10–19 GB";
     default:
       return "";
   }
@@ -451,9 +515,18 @@ function isQuantName(text: string): boolean {
  * 「使用已有模型」用它判断这个文件是哪个量化，认不出就没法复用。
  */
 export function quantOfName(name: string): string | null {
-  const stem = name
-    .replace(/\.gguf$/i, "")
+  const bare = name
+    .replace(/\.(?:gguf|strata)$/i, "")
     .replace(/-\d{5}-of-\d{5}$/i, "");
+  // Inkling 的档名不是量化名：`Inkling-2-Mini-SQv2-20.strata` → SQ-20、
+  // `Inkling-2-Mini-SQ-15.strata` → SQ-15、`Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` → GSQ-RCO-IQ3_S
+  // （安装器 `--model` 认的就是这几个 build 名）。
+  if (/inkling/i.test(bare)) {
+    const sq = /-sq(?:v2)?-(\d+)$/i.exec(bare);
+    if (sq) return `SQ-${sq[1]}`;
+    if (/gsq-rco-iq3_s$/i.test(bare)) return "GSQ-RCO-IQ3_S";
+  }
+  const stem = bare;
   // Gyro 家族的文件名是 `<模型>-Gyro-S-TQ1_0.gguf`：安装器认 `--model Gyro-S`，
   // 末尾的 `TQ1_0` 只是打包格式，不能当作量化名（用户 m02766）。
   const gyro = /-(gyro-[sm])(?:-tq1_0)?$/i.exec(stem);
@@ -468,6 +541,8 @@ export function quantOfName(name: string): string | null {
 /** 从 GGUF 文件名里认出安装器家族（规则同 `strata_community::infer_family`）。 */
 export function familyOfName(name: string, quant: string): CatalogFamily | null {
   const stem = name.toLowerCase();
+  // Inkling 要排在 `UD-` 之前：它的 UD-Q4_K_XL 会被当成 Unsloth 的档
+  if (stem.includes("inkling")) return "inkling-2-mini";
   if (quant.startsWith("Gyro-") || stem.includes("gyro")) return "gyro";
   if (stem.includes("qwen3.6")) return "qwen36";
   if (stem.includes("swift")) return "swift";

@@ -610,6 +610,27 @@ export interface StrataEngineState {
   pinned: string | null;
   usable: boolean;
   update_notice: string | null;
+  /**
+   * 按模型形状单独装的引擎（用户 m02945）。
+   *
+   * 通用引擎只跑 Qwen/Swift/Coder/Gyro 那一类；Inkling-2-Mini 用的是独立的
+   * `strata-inkling`，装在自己的形状目录里，版本与通用引擎各走各的。
+   * 控制端没装任何形状引擎时为空数组。
+   */
+  shapes: StrataShapeEngine[];
+}
+
+/** 某个模型形状专用的引擎（控制端 `shape_engine.status()` 的一行）。 */
+export interface StrataShapeEngine {
+  /** 形状名，如 `inkling2`（控制端的形状标识，不是模型名） */
+  shape: string;
+  /** 组件 id，如 `strata-inkling` */
+  component: string | null;
+  /** 组件版本；没装时为空 */
+  version: string | null;
+  exe: string | null;
+  usable: boolean;
+  notice: string | null;
 }
 
 /**

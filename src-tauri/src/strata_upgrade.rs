@@ -658,6 +658,23 @@ pub fn describe(report: &serde_json::Value, scope: Scope) -> String {
     parts.join(" / ")
 }
 
+/// 这次点「更新」要不要真跑一次 `update`。
+///
+/// 通用引擎 / 控制器都没新版时通常直接短路（不白读 feed、不白拉几百 MB）；但只要本机装了
+/// 分模型引擎（`components\shapes\<形状>\engine`），就得跑 —— 控制端的 `--check` 不报
+/// 形状引擎的版本，只有 `update` 才会按已装的形状各比对一次。
+fn update_needed(engine_out: bool, control_out: bool, shapes: &[String], scope: Scope) -> bool {
+    engine_out || control_out || (scope.wants_engine() && !shapes.is_empty())
+}
+
+/// 在「已是最新」这类一句话后面补上这次会顺带检查的分模型引擎。
+fn summary_with_shapes(summary: String, shapes: &[String], scope: Scope) -> String {
+    if shapes.is_empty() || !scope.wants_engine() {
+        return summary;
+    }
+    format!("{summary}；分模型引擎按已装的一并处理：{}", shapes.join(" / "))
+}
+
 /// 起一个升级进程。**先跑一次 `--check`**：没有新版本就不下载（几百 MB 的包不该白拉）。
 ///
 /// 目录为空时先 `bootstrap_control` 装控制器（否则连 `update` 都跑不了），引擎仍交给控制端。
@@ -681,8 +698,17 @@ pub fn start(
     let report = check()?;
     let engine_out = scope.wants_engine() && side_outdated(&report, "engine");
     let control_out = scope.wants_control() && side_outdated(&report, "control");
-    let summary = describe(&report, scope);
-    if !engine_out && !control_out {
+    // `--check` 只报通用引擎与控制器（控制端 `updater.check()` 里没有 shapes），但 `update`
+    // 会为本机**已装**的每个模型形状各跑一次（`updater.py::_shape_steps`）—— 所以有分模型
+    // 引擎时不能因为「通用侧都最新」就短路，否则 Inkling-2-Mini 的 `strata-inkling` 永远升不上
+    // 去（用户 m02945：更新范围要按用户有哪些模型决定）。
+    let shapes = if scope.wants_engine() {
+        crate::strata::installed_shapes(&configured)
+    } else {
+        Vec::new()
+    };
+    let summary = summary_with_shapes(describe(&report, scope), &shapes, scope);
+    if !update_needed(engine_out, control_out, &shapes, scope) {
         return Ok((None, summary));
     }
     let (root, python, script) = locate()?;
@@ -866,6 +892,37 @@ mod tests {
         let text = describe(&report, Scope::Control);
         assert!(text.starts_with("已是最新"), "实际：{text}");
         assert!(text.contains("控制器 0.1.51"), "实际：{text}");
+    }
+
+    #[test]
+    fn installed_shapes_keep_the_update_from_short_circuiting() {
+        // 用户 m02945：`--check` 不报分模型引擎，所以有形状引擎时要照跑 `update`
+        let none: Vec<String> = Vec::new();
+        assert!(!update_needed(false, false, &none, Scope::All));
+        let shapes = vec!["inkling2".to_string()];
+        assert!(update_needed(false, false, &shapes, Scope::All));
+        assert!(update_needed(false, false, &shapes, Scope::Engine));
+        // 只升控制器时不碰引擎，也就没必要替形状跑一次
+        assert!(!update_needed(false, false, &shapes, Scope::Control));
+        // 通用侧有新版本时照旧
+        assert!(update_needed(true, false, &none, Scope::Engine));
+        assert!(update_needed(false, true, &none, Scope::Control));
+        // 一句话里点名这次会顺带处理哪些形状
+        let text = summary_with_shapes(
+            "已是最新（引擎 0.1.50，控制器 0.1.52）".to_string(),
+            &shapes,
+            Scope::All,
+        );
+        assert!(text.contains("分模型引擎"), "实际：{text}");
+        assert!(text.contains("inkling2"), "实际：{text}");
+        assert_eq!(
+            summary_with_shapes("引擎已是最新".to_string(), &none, Scope::All),
+            "引擎已是最新"
+        );
+        assert_eq!(
+            summary_with_shapes("控制器已是最新".to_string(), &shapes, Scope::Control),
+            "控制器已是最新"
+        );
     }
 
     #[test]

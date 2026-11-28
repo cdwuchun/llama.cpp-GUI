@@ -12,6 +12,19 @@ const TABS: {
   id: Tab;
   label: string;
 }[] = [{ id: "service", label: "服务" }, { id: "paths", label: "通用" },];
+/**
+ * 形状标识 → 用户看得懂的模型名与引擎名（用户 m02945）。
+ *
+ * 控制端只给 `inkling2` 这种内部形状名（`shape_engine.component_id()` 再拼成
+ * `strata-inkling`）。不认识的形状原样显示，别把名字吞掉。
+ */
+const SHAPE_MODELS: Record<string, { name: string; engine: string }> = {
+  inkling2: { name: "Inkling-2-Mini", engine: "strata-inkling" },
+  hy4: { name: "Hy4-Flash", engine: "strata-hy4" },
+};
+function shapeModel(shape: string): { name: string; engine: string } {
+  return SHAPE_MODELS[shape] ?? { name: shape, engine: `strata-${shape}` };
+}
 export function SettingsPanel() {
   const settings = useApp((s) => s.settings);
   const busy = useApp((s) => s.busy);
@@ -94,6 +107,14 @@ export function SettingsPanel() {
   const chosenEngine = settings.strata_engine ?? "";
   /** 「自动跟随最新」只有一个开关（用户 m03170）：两个字段都开才算开，免得历史数据不一致时显示错 */
   const autoLatest = settings.strata_auto_controller && settings.strata_auto_engine;
+  /**
+   * 按模型单独装的引擎（用户 m02945）。
+   *
+   * Inkling-2-Mini 跑的是独立引擎 `strata-inkling`，Hy4-Flash 是 `strata-hy4`：它们装在
+   * `<根>\components\shapes\<shape>\engine\` 里，版本与通用引擎各走各的，所以下面按模型分行显示。
+   * 控制端只在装了形状引擎时才给这个列表，空数组 = 本机没有这类模型。
+   */
+  const shapeEngines = engineState?.shapes ?? [];
   /** 读控制器跟踪的引擎版本（只读，不提供手选；用户 m02756 第 2 条） */
   async function loadEngineState() {
     try {
@@ -742,7 +763,12 @@ export function SettingsPanel() {
                       </div>
                     )}
                     <div className="st-row st-subhead">
-                      <span className="st-card__title">引擎</span>
+                      <span
+                        className="st-card__title"
+                        title="通用引擎 strata-engine：跑 Qwen / Swift / Coder / Gyro / NVFP4 / DeepSeek 这一类的模型"
+                      >
+                        引擎（通用）
+                      </span>
                       <span className="st-badge">{engines.length} 个版本</span>
                     </div>
                     {engines.length === 0 ? (
@@ -794,6 +820,66 @@ export function SettingsPanel() {
                         控制器报告的引擎不可用{engineState.update_notice ? `：${engineState.update_notice}` : ""}。
                       </div>
                     )}
+                    <div className="st-row st-subhead">
+                      <span
+                        className="st-card__title"
+                        title="按模型形状单独安装的引擎：Inkling-2-Mini 用 strata-inkling，Hy4-Flash 用 strata-hy4，版本各自独立"
+                      >
+                        引擎（分模型）
+                      </span>
+                      <span className="st-badge">{shapeEngines.length} 个模型</span>
+                    </div>
+                    {shapeEngines.length === 0 ? (
+                      <div className="st-hint">
+                        本机还没有按模型单独装的引擎。下载 Inkling-2-Mini 这类其它形状的模型时，安装器会装上它自己的引擎（如{" "}
+                        <code>strata-inkling</code>），装好后这里按模型列出来。
+                      </div>
+                    ) : (
+                      <div className="st-scroll">
+                        <table className="st-table">
+                          <thead>
+                            <tr>
+                              <th>模型</th>
+                              <th>引擎</th>
+                              <th>版本</th>
+                              <th>状态</th>
+                              <th>路径</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {shapeEngines.map((s) => {
+                              const model = shapeModel(s.shape);
+                              return (
+                                <tr key={s.shape}>
+                                  <td>{model.name}</td>
+                                  <td className="mono">{s.component ?? model.engine}</td>
+                                  <td className="mono">{s.version ?? "—"}</td>
+                                  <td>
+                                    {s.usable ? (
+                                      <span className="st-badge st-badge--ok">可用</span>
+                                    ) : (
+                                      <span
+                                        className="st-badge st-badge--warn"
+                                        title={s.notice ?? "控制端没找到可用的引擎包"}
+                                      >
+                                        不可用
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="mono break-all" title={s.exe ?? ""}>
+                                    {s.exe ? dirOf(s.exe) : "—"}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                    <div className="st-hint">
+                      「更新」按本机装了的形状各更新一次：有 Inkling-2-Mini 才装 / 升{" "}
+                      <code>strata-inkling</code>，没有就不动它 —— 更新范围由你已有的模型决定。
+                    </div>
                   </div>
                 </section>
                 <section className="st-card st-card--wide">

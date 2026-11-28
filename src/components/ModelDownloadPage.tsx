@@ -40,6 +40,7 @@ import {
   MODEL_CATALOG,
   applyControlCatalog,
   catalogQuantEngineGate,
+  catalogQuantReleaseGate,
   catalogReleaseGate,
   deepseek41DiskNeedGB,
   deepseek41HasCard,
@@ -111,7 +112,7 @@ type Selection = { quant: string; context: number; images: boolean };
 function initialSelection(model: CatalogModel): Selection {
   return {
     quant: model.quants[0] ?? "",
-    context: model.fixedContext ?? DOWNLOAD_CONTEXT_PRESETS[0],
+    context: model.fixedContext ?? model.defaultContext ?? DOWNLOAD_CONTEXT_PRESETS[0],
     images: model.images,
   };
 }
@@ -410,6 +411,11 @@ export function ModelDownloadPage({ onNavigate }: { onNavigate?: (tab: "models" 
     ? catalogQuantEngineGate(selected.family, selection.quant, engineVersion)
     : null;
   const quantBlocked = quantGate !== null && !quantGate.ok;
+  // 家族里后加的档位（Inkling 的 UD-Q4_K_XL 是 0.2.20、GSQ-RCO-IQ3_S 是 0.2.23）单独再挡一次
+  const quantReleaseGate = selected
+    ? catalogQuantReleaseGate(selected.family, selection.quant, strataRelease)
+    : null;
+  const quantReleaseBlocked = quantReleaseGate !== null && !quantReleaseGate.ok;
 
   // 首次挂载：只读本机信息（内存 / 显卡 / Strata 发布版本）与当前下载进度。
   // 控制端与引擎版本来自设置，不再每次重新扫描（用户 m02766）。
@@ -606,6 +612,12 @@ export function ModelDownloadPage({ onNavigate }: { onNavigate?: (tab: "models" 
         setLocalError(`需要 Strata ${releaseGate?.minRelease}+（当前 ${strataRelease ?? "未读到发布版本"}）`);
         return;
       }
+      if (!options?.ggufDir && quantReleaseBlocked) {
+        setLocalError(
+          `这一档需要 Strata ${quantReleaseGate?.minRelease}+（当前 ${strataRelease ?? "未读到发布版本"}）`,
+        );
+        return;
+      }
       if (!options?.ggufDir && quantBlocked) {
         setLocalError(`这个量化需要引擎 ${quantGate?.minEngine}+（当前 ${engineVersion ?? "未知"}）`);
         return;
@@ -657,6 +669,8 @@ export function ModelDownloadPage({ onNavigate }: { onNavigate?: (tab: "models" 
       prefs,
       quantBlocked,
       quantGate?.minEngine,
+      quantReleaseBlocked,
+      quantReleaseGate?.minRelease,
       releaseGate?.minRelease,
       engineVersion,
       selected,
@@ -891,6 +905,10 @@ export function ModelDownloadPage({ onNavigate }: { onNavigate?: (tab: "models" 
     32,
   );
   const estimate = estimatePerformance(selected.family, selection.quant, hardware);
+  // 家族自有上下文档位（Inkling 只到 256K，安装器不认页面那套 384K/512K/1M）
+  const contextPresets = selected.contextPresets ?? DOWNLOAD_CONTEXT_PRESETS;
+  // 这个家族跑在哪个引擎上：通用引擎之外的模型各有独立引擎（用户 m02945）
+  const shapeEngine = shapeEngineOf(selected.family);
 
   const taskCount = (running ? 1 : 0) + (orcaRunning ? 1 : 0) + (communityRunning ? 1 : 0);
 
@@ -1108,7 +1126,9 @@ export function ModelDownloadPage({ onNavigate }: { onNavigate?: (tab: "models" 
                     {selected.quants.map((quant) => {
                       const info = selected.quantInfo[quant] ?? { downloadGB: 0, ramGB: 0 };
                       const gate = catalogQuantEngineGate(selected.family, quant, engineVersion);
-                      const rowBlocked = gate !== null && !gate.ok;
+                      const relGate = catalogQuantReleaseGate(selected.family, quant, strataRelease);
+                      const relBlocked = relGate !== null && !relGate.ok;
+                      const rowBlocked = (gate !== null && !gate.ok) || relBlocked;
                       const rowRam = info.weightsGB ?? info.ramGB;
                       const rowFit = fitOf(rowRam, budgetGB, null);
                       const rowEstimate = estimatePerformance(selected.family, quant, hardware);
@@ -1134,7 +1154,10 @@ export function ModelDownloadPage({ onNavigate }: { onNavigate?: (tab: "models" 
                             {info.experimental ? <small className="model-download-badge">实验</small> : null}
                             {info.manualOnly ? <small className="model-download-badge">仅手动</small> : null}
                             {info.qualityLoss ? <small className="model-download-badge">质量 {info.qualityLoss}</small> : null}
-                            {rowBlocked ? <small className="model-download-badge">需引擎 {gate?.minEngine}+</small> : null}
+                            {gate && !gate.ok ? <small className="model-download-badge">需引擎 {gate.minEngine}+</small> : null}
+                            {relBlocked ? (
+                              <small className="model-download-badge">需 Strata {relGate?.minRelease}+</small>
+                            ) : null}
                           </span>
                           <span>{info.downloadGB} GB</span>
                           <span className="model-download-mem">
@@ -1188,6 +1211,7 @@ export function ModelDownloadPage({ onNavigate }: { onNavigate?: (tab: "models" 
                       </b>
                       <span className="model-download-preset-summary">
                         {formatContextTokens(selection.context)} 上下文 · {selection.images ? "图像开启" : "图像关闭"}
+                        {shapeEngine ? ` · 引擎 ${shapeEngine}（随模型装）` : ""}
                       </span>
                       <button
                         type="button"
@@ -1209,7 +1233,7 @@ export function ModelDownloadPage({ onNavigate }: { onNavigate?: (tab: "models" 
                             {/* 384K / 512K / 1M 三个「实验性」档用户要求去掉，只留常用三档。
                                 标签外观照性能测试页「测试计划」的 .st-tier：前面带勾选框、选中时淡绿底，
                                 但尺寸按下载页原来那套（28px 高 / 12px 字），不跟着放大（用户 m00888）。 */}
-                            {DOWNLOAD_CONTEXT_PRESETS.filter((preset) => !isExtendedContext(preset)).map((preset) => {
+                            {contextPresets.filter((preset) => !isExtendedContext(preset)).map((preset) => {
                               const on = selection.context === preset;
                               return (
                                 <button
@@ -1334,7 +1358,7 @@ export function ModelDownloadPage({ onNavigate }: { onNavigate?: (tab: "models" 
                     <button
                       type="button"
                       className="st-btn st-btn--primary"
-                      disabled={submitting || anyRunning || blocked || quantBlocked}
+                      disabled={submitting || anyRunning || blocked || quantBlocked || quantReleaseBlocked}
                       onClick={() => void start()}
                     >
                       {submitting ? "正在检查并提交…" : `下载并准备 · ${downloadGB} GB`}
@@ -1711,11 +1735,31 @@ export function ModelDownloadPage({ onNavigate }: { onNavigate?: (tab: "models" 
   );
 }
 
+/**
+ * 这个家族跑在哪个独立引擎上（用户 m02945：不同模型对应的引擎不一样）。
+ *
+ * 通用引擎 `strata-engine` 管 Qwen / Swift / Coder / Unsloth / Gyro / NVFP4 / DeepSeek
+ * 那一类；「其它形状」的模型各自要一份引擎（控制端装在
+ * `components\shapes\<形状>\engine\<版本>-<平台>-<后端>`），下载时由官方安装器一并装好，
+ * 所以这里只做展示。返回 null = 用通用引擎。
+ */
+function shapeEngineOf(family: string): string | null {
+  switch (family) {
+    case "inkling-2-mini":
+      return "strata-inkling";
+    default:
+      return null;
+  }
+}
+
 /** 每个家族挑一个贴切的图标（FontAwesome，与全站一致） */
 function dsv41Icon(family: string): string {
   switch (family) {
     case "deepseek41":
       return "fa-brain";
+    case "inkling-2-mini":
+      // 循环专家（中间 12 层跑 3 遍）用原子图标区分
+      return "fa-atom";
     case "coder":
       return "fa-code";
     case "qwen36":
@@ -1736,6 +1780,8 @@ interface TaskView {
   running: boolean;
   ok: boolean | null;
   percent: number;
+  /** 归一化后的阶段（`starting` / `check` / `download` / `engine` / `config` / `done` …） */
+  phase: string;
   detail: string;
   message: string;
   logTail: string[];
@@ -1766,6 +1812,7 @@ function communityTaskView(snapshot: StrataCommunitySetupSnapshot | null): TaskV
     running: snapshot.running,
     ok: snapshot.ok,
     percent: snapshot.percent,
+    phase: snapshot.phase,
     detail: ["社区", snapshot.modelName, PHASE_LABEL[snapshot.phase] ?? snapshot.phase]
       .filter(Boolean)
       .join(" · "),
@@ -1783,6 +1830,7 @@ function downloadTaskView(snapshot: StrataDownloadSnapshot | null): TaskView | n
     running: snapshot.running,
     ok: snapshot.ok,
     percent: snapshot.percent,
+    phase: snapshot.phase,
     detail: [snapshot.family, snapshot.quant, PHASE_LABEL[snapshot.phase] ?? snapshot.phase]
       .filter(Boolean)
       .join(" · "),
@@ -1808,6 +1856,7 @@ function orcaTaskView(snapshot: StrataOrcaSnapshot | null): TaskView | null {
     running: snapshot.running,
     ok: snapshot.ok,
     percent: snapshot.percent,
+    phase: snapshot.phase,
     detail: `ORCA · IQ3_XXS · ${phase}`,
     message: snapshot.message,
     logTail: snapshot.logTail,
@@ -1824,6 +1873,9 @@ function TaskPanel({ task, onCancel }: { task: TaskView | null; onCancel: () => 
   const label = task.running ? "正在下载" : task.ok ? "已完成" : "已结束";
   const icon = task.running ? "fa-download" : task.ok ? "fa-circle-check" : "fa-triangle-exclamation";
   const percent = Math.max(0, Math.min(100, Math.round(task.percent)));
+  // 下载前的阶段（检查本机 / 装模型专用引擎 / 解包）没有百分比，进度行要等第一片开始下载才出现：
+  // 这时进度条走不确定态，右侧显示转圈而不是「0%」，否则看着像卡死（用户 m00892）。
+  const pending = task.running && percent <= 0;
   return (
     <div className={`model-download-task is-${state}`}>
       <div className="model-download-task-head">
@@ -1835,7 +1887,13 @@ function TaskPanel({ task, onCancel }: { task: TaskView | null; onCancel: () => 
           <small>{task.detail}</small>
         </div>
         {task.running ? (
-          <span className="model-download-task-percent">{percent}%</span>
+          pending ? (
+            <span className="model-download-task-percent is-pending" title={PHASE_LABEL[task.phase] ?? "准备中"}>
+              <i className="fas fa-spinner fa-spin" />
+            </span>
+          ) : (
+            <span className="model-download-task-percent">{percent}%</span>
+          )
         ) : task.size ? (
           <span className="model-download-task-percent is-size">{task.size}</span>
         ) : null}
@@ -1845,7 +1903,17 @@ function TaskPanel({ task, onCancel }: { task: TaskView | null; onCancel: () => 
           </button>
         )}
       </div>
-      <progress className="model-download-progress" value={percent} max={100} />
+      {pending ? (
+        <div
+          className="model-download-progress is-pending"
+          role="progressbar"
+          aria-label={PHASE_LABEL[task.phase] ?? "准备中"}
+        >
+          <span />
+        </div>
+      ) : (
+        <progress className="model-download-progress" value={percent} max={100} />
+      )}
       {task.message && <p className="model-download-task-message">{task.message}</p>}
       {task.logTail.length > 0 && (
         <details className="model-download-task-log">

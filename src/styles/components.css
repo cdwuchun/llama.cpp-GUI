@@ -4741,6 +4741,12 @@ rect.scenario-column.is-failed {
     font-size: var(--st-fs-md);
 }
 
+/* 没有百分比时右侧显示转圈（阶段名在 detail 行里，标题即阶段） */
+.model-download-task-percent.is-pending {
+    color: var(--st-accent);
+    font-size: var(--st-fs-md);
+}
+
 .model-download-task .st-btn {
     flex: none;
 }
@@ -4786,6 +4792,41 @@ rect.scenario-column.is-failed {
 
 .model-download-progress::-moz-progress-bar {
     background: var(--st-accent);
+}
+
+/* 没有百分比的阶段（检查本机 / 装模型专用引擎 / 解包）：不确定态滚动条代替停在 0% 的静止条（用户 m00892）。 */
+.model-download-progress.is-pending {
+    position: relative;
+    display: block;
+    height: 8px;
+    overflow: hidden;
+    border-radius: var(--st-r-pill);
+    background: var(--st-line);
+}
+
+.model-download-progress.is-pending > span {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    width: 38%;
+    border-radius: inherit;
+    background: var(--st-accent);
+    animation: model-download-pending 1.2s var(--st-ease) infinite;
+}
+
+@keyframes model-download-pending {
+    from {
+        transform: translateX(-100%);
+    }
+
+    to {
+        transform: translateX(265%);
+    }
+}
+
+.model-download-task.is-failed .model-download-progress.is-pending > span {
+    background: var(--st-danger);
 }
 
 .model-download-task.is-failed .model-download-progress::-webkit-progress-value {
