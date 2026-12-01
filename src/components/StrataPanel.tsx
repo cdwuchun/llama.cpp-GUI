@@ -34,6 +34,12 @@ import {
   validateStrataParams,
   validateStrataSampling,
 } from "../utils/strataParams";
+import {
+  inklingConfigToState,
+  inklingParamSchema,
+  inklingStateToConfig,
+  validateInklingParams,
+} from "../utils/inklingParams";
 import { fmtSize } from "../utils/models";
 import { getModelIcon } from "../utils/modelIcon";
 import { Modal } from "./Sheet";
@@ -274,8 +280,12 @@ function ConfigCard({
       <button
         type="button"
         className="btn-icon"
-        disabled={busy}
-        title="参数调优：用官方 strata tune 反复实测吞吐，把最快的那组参数直接写进 config（记录留在 Strata 目录的 tune-records 下，重启模型生效）"
+        disabled={busy || !!entry.shape}
+        title={
+          entry.shape
+            ? `这套模型跑的是独立引擎（${basename(entry.engine ?? "") || entry.shape}），上游不为它调优：速度与显存位置由引擎自己决定（用户 m02552）`
+            : "参数调优：用官方 strata tune 反复实测吞吐，把最快的那组参数直接写进 config（记录留在 Strata 目录的 tune-records 下，重启模型生效）"
+        }
         onClick={onTune}
       >
         <i className="fas fa-wand-magic-sparkles" />
@@ -398,6 +408,15 @@ function StrataConfigSheet({
     entry.engine_exists && entry.engine && !entry.engine.startsWith("component:")
       ? entry.engine
       : null;
+  /** 分模型引擎的形状（`inkling2` / `hy4`）；通用引擎为 null（用户 m02552）。 */
+  const shape = entry.shape ?? null;
+  /** Inkling-2-Mini 跑的是 `strata-inkling`，参数表与通用 `strata.exe` 不是一套。 */
+  const isInkling = shape === "inkling2";
+  const paramSchema = isInkling ? inklingParamSchema : strataParamSchema;
+  const formStateOf = (cfg: Record<string, unknown>) =>
+    isInkling ? inklingConfigToState(cfg) : configToState(cfg);
+  const configOf = (cfg: Record<string, unknown>, state: Record<string, ParamState>) =>
+    isInkling ? inklingStateToConfig(cfg, state) : stateToConfig(cfg, state, engineExe);
 
   const file = fileOf(entry);
   const running = !!status.running && !!status.config_path && basename(status.config_path) === file;
@@ -451,7 +470,7 @@ function StrataConfigSheet({
         if (cancelled) return;
         const obj = JSON.parse(text) as Record<string, unknown>;
         setFormConfig(obj);
-        const nextState = configToState(obj);
+        const nextState = formStateOf(obj);
         setFormState(nextState);
         // 读进来的这一刻就是"打开时"的内容，作为关闭前询问的基线
         initialFormRef.current = JSON.stringify(nextState);
@@ -492,7 +511,7 @@ function StrataConfigSheet({
     }
     // 采样默认值写的是 config 顶层 sampling 块，上游对坏值直接拒绝启动（server.py），
     // 所以在写盘前先拦一次（清空不算错：那等于删掉该键、回引擎默认）
-    const samplingError = validateStrataSampling(formState);
+    const samplingError = isInkling ? null : validateStrataSampling(formState);
     if (samplingError) {
       setFormError(samplingError);
       return false;
@@ -500,7 +519,7 @@ function StrataConfigSheet({
     // 并发参数的依赖校验也要在写盘前再过一遍：左栏可以直接改 config 原文，
     // 绕过右栏的勾选拦截（用户 m03848「不满足开启要求要拒绝开启并提示」）
     const args = Array.isArray(formConfig.args) ? formConfig.args : [];
-    const paramError = validateStrataParams(formState, args);
+    const paramError = isInkling ? validateInklingParams(formState) : validateStrataParams(formState, args);
     if (paramError) {
       setFormError(paramError);
       return false;
@@ -508,7 +527,7 @@ function StrataConfigSheet({
     // args 只改参数表认识的 flag（顺序不变、未收录的原样保留）；
     // 顶层只写 vision.*、sampling.*、open_browser、drafting / mtp / vram_elastic / vram_segment_mib，
     // 其余顶层键不动（R6）
-    const next = stateToConfig(formConfig, formState, engineExe);
+    const next = configOf(formConfig, formState);
     const ok = await writeStrataConfig(file, JSON.stringify(next, null, 1));
     setFormError(ok ? "" : "写回 config 失败，见右上角错误");
     // 写盘成功就把基线挪到当前表单，否则之后点「取消」还要被问一次
@@ -537,7 +556,7 @@ function StrataConfigSheet({
   const onFormChange = (next: Record<string, ParamState>) => {
     setFormState(next);
     if (!formConfig) return;
-    setRawText(JSON.stringify(stateToConfig(formConfig, next, engineExe), null, 1));
+    setRawText(JSON.stringify(configOf(formConfig, next), null, 1));
     setRawError("");
   };
 
@@ -558,7 +577,7 @@ function StrataConfigSheet({
     setRawError("");
     const obj = parsed as Record<string, unknown>;
     setFormConfig(obj);
-    setFormState(configToState(obj));
+    setFormState(formStateOf(obj));
   };
 
 
@@ -587,6 +606,17 @@ function StrataConfigSheet({
   const right = (
     <div>
       <DraftingNotice file={file} />
+      {isInkling && (
+        <div className="notice">
+          <i className="fas fa-circle-info" />
+          <div>
+            这套模型跑的是独立引擎 <code>strata-inkling</code>，参数表与通用引擎不是一套：没有采样器 /
+            批处理，显存按<b>专家</b>分层（<code>--vram-experts-gb</code> / <code>--ram-experts-gb</code>），
+            上下文只有 8K–256K 五档，草稿器写 config 顶层。
+            <code>--native</code> / <code>--vision</code> / <code>--dspark</code> 是安装事实，这里只读。
+          </div>
+        </div>
+      )}
       {launchPreset && (
         <div className="notice">
           <i className="fas fa-rocket" />
@@ -600,10 +630,18 @@ function StrataConfigSheet({
       <ParamForm
         state={formState}
         onChange={onFormChange}
-        schema={strataParamSchema}
+        schema={paramSchema}
         persistKey={`strataParams:${file}`}
-        onBeforeToggle={(key, state) =>
-          checkStrataParamEnable(key, state, Array.isArray(formConfig?.args) ? formConfig.args : [])
+        onBeforeToggle={
+          // Inkling 的表里没有互相依赖的开关，不需要前置拦截
+          isInkling
+            ? undefined
+            : (key, state) =>
+                checkStrataParamEnable(
+                  key,
+                  state,
+                  Array.isArray(formConfig?.args) ? formConfig.args : [],
+                )
         }
       />
     </div>

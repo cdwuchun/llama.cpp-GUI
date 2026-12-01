@@ -1068,6 +1068,12 @@ export function installFactFlags(args: unknown[]): string[] {
   return out;
 }
 
+/** 引擎可执行文件的基名（`strata.exe` / `strata-inkling.exe`）：判断两份 config 是不是同一个引擎组件 */
+function engineStem(exe: string): string {
+  const base = exe.replace(/\\/g, "/").split("/").pop() ?? "";
+  return base.replace(/\.exe$/i, "").toLowerCase();
+}
+
 /**
  * config → 表单状态：args 走 `argsToState`，再灌入顶层字段（`vision.*` / `open_browser` / `sampling.*`）。
  *
@@ -1157,8 +1163,12 @@ export function stateToConfig(
   const next: Record<string, unknown> = { ...cfg, args: stateToArgs(args, state) };
   if (engineExe) {
     const prevExe = typeof cfg.exe === "string" ? cfg.exe : "";
-    // 引用形态（`component:strata-engine`）保持不动；绝对路径才同步成当前解析结果
-    if (!prevExe.startsWith("component:")) next.exe = engineExe;
+    // 引用形态（`component:strata-engine`）保持不动；绝对路径才同步成当前解析结果。
+    // **只在同一个引擎组件内同步**：分模型引擎（`strata-inkling`）的 config 被写成通用
+    // `strata.exe` 之后模型就起不来了（用户 m02552 的现场），基名不同就别动。
+    if (!prevExe.startsWith("component:") && (prevExe === "" || engineStem(prevExe) === engineStem(engineExe))) {
+      next.exe = engineExe;
+    }
   }
 
   // 采样默认值：写回 config 顶层 sampling 块。GUI 不认识的键原样保留

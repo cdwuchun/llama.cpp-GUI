@@ -189,6 +189,19 @@ fn spawn_reader<R: std::io::Read + Send + 'static>(
 
 /// 起一个调优进程。`mode` 只认 `quick` / `thorough`（其它一律当 quick）。
 pub fn start(hub: Arc<LogHub>, config: &Path, mode: &str) -> Result<TuneJob, String> {
+    // 分模型引擎（`strata-inkling` / `strata-hy4`）上游直接拒绝调优：速度与显存位置由引擎
+    // 自己按探测结果决定（`strata_cli/tune_commands.py::INKLING_NO_TUNING`）。不提前拦住的话
+    // 表现为「调优失败」（用户 m02552 第 2 点），所以这里给出原因而不是起进程。
+    if let Some(shape) = crate::strata::config_shape(config) {
+        let engine = match shape.as_str() {
+            "inkling2" => "strata-inkling",
+            "hy4" => "strata-hy4",
+            _ => "它的专用引擎",
+        };
+        return Err(format!(
+            "这套模型不用调优：{engine} 自己决定速度与显存位置（上游 tune auto 对这类模型直接拒绝，不是失败）"
+        ));
+    }
     let root = crate::strata::root()
         .filter(|root| root.is_dir())
         .ok_or_else(|| "未找到 Strata 目录（设置 → 通用 → Strata 目录 可指定）".to_string())?;

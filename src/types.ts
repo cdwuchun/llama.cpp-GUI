@@ -197,6 +197,13 @@ export interface StrataModelEntry {
   /** 只告诉前端"有没有设密钥"，密钥本身不下沉到 WebView */
   has_api_key: boolean;
   engine: string | null;
+  /**
+   * 这套模型用的是**分模型引擎**时的形状名（`inkling2` / `hy4`）；通用引擎为 `null`。
+   *
+   * 参数表与调优支持都要按它区分：Inkling-2-Mini 跑的是 `strata-inkling`，参数与
+   * 通用 `strata.exe` 不是一套（用户 m02552）。
+   */
+  shape: string | null;
   cwd: string | null;
   run_script: string | null;
   /** 上下文上限：Rust 侧是 `Option<String>`（config 里就是字符串），所以要用前先转数字 */

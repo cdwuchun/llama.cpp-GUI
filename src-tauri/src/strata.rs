@@ -76,6 +76,12 @@ pub struct StrataModelEntry {
     /// 引擎可执行文件的绝对路径。config 里写的是 `component:strata-engine` 时，
     /// 已由 [`resolve_component`] 展开成组件目录里的真实文件。
     pub engine: PathBuf,
+    /// 这套 config 用的是**分模型引擎**时，形状名（`inkling2` / `hy4`）；通用引擎为 `None`。
+    ///
+    /// 判据是引擎路径落在 `components\shapes\<形状>\engine\` 或 `<根>\shapes\<形状>\engine\` 下；
+    /// config 的 `arch`（`inkling2_loop` / `hy4flash`）也认，用来修「exe 被写回成通用引擎」
+    /// 的历史 config（用户 m02552 反馈的 Inkling 参数弹窗问题之一）。
+    pub shape: Option<String>,
     pub cwd: PathBuf,
     pub run_script: Option<PathBuf>,
     pub max_context: Option<String>,
@@ -241,7 +247,7 @@ fn parse_config(path: &Path, preferred: Option<&Path>) -> Option<StrataModelEntr
     //   的装在 `components\shapes\<形状>\engine\<包>\`，由 [`resolve_reference`] 按 id 分派。
     let reference = engine.starts_with(COMPONENT_PREFIX);
     let declared = PathBuf::from(&engine);
-    let engine_path = if reference {
+    let mut engine_path = if reference {
         resolve_reference(&root, &engine)
             .map(|c| c.exe)
             .unwrap_or_else(|| declared.clone())
@@ -260,13 +266,29 @@ fn parse_config(path: &Path, preferred: Option<&Path>) -> Option<StrataModelEntr
         }
     };
     let engine_exists = engine_path.is_file();
+    // 形状模型的 exe 被写回成通用引擎时自愈（用户 m02552）：`arch` 说明这套 config 跑的是
+    // 独立形状引擎（`inkling2_loop` / `hy4flash`），通用 `strata.exe` 喂不动它。按 arch 找回
+    // 对应的形状引擎并顺手改写 config，否则参数弹窗一保存就把 exe 洗成 `strata.exe`。
+    let mut shape_forced = false;
+    if shape_of_engine_path(&engine_path).is_none() {
+        if let Some(shape) = value.get("arch").and_then(|v| v.as_str()).and_then(shape_of_arch) {
+            let found = shape_component(shape)
+                .and_then(|id| resolve_component_in(&shape_engine_folders(&root), id));
+            if let Some(component) = found {
+                engine_path = component.exe;
+                shape_forced = true;
+            }
+        }
+    }
+    let engine_path = engine_path;
+    let engine_exists = engine_exists || engine_path.is_file();
     let engine_version =
         component_version_at(&engine_path).or_else(|| engine_version(&engine_path));
     // 引用是**过渡形态**：`settle_engine()` 在扫盘前就把它们展开成绝对路径（用户 m01083：
     // 形状引擎的 `component:strata-inkling` 也一样），这里只解析、不改写，免得设置页传进来的
     // `preferred` 与引用同时存在时来回改文件（用户 m04934）。绝对路径仍按
     // 「设置页选定 / 声明仍在 / 跟同一个引擎的当前版本」的规则改写。
-    let engine_stale = !reference && engine_path != declared;
+    let engine_stale = shape_forced || (!reference && engine_path != declared);
     if engine_stale {
         // 只改 `exe` 与 `vision.exe` 的值，其余键原样保留；写失败时保留原值（下次扫描再试）。
         // vision 一起同步：引擎包是「一个版本一个目录」，视觉跑旧目录会加载旧 DLL。
@@ -341,6 +363,7 @@ fn parse_config(path: &Path, preferred: Option<&Path>) -> Option<StrataModelEntr
             .map(|s| !s.is_empty())
             .unwrap_or(false),
         api_key: obj.get("api_key").and_then(|v| v.as_str()).map(|s| s.to_string()),
+        shape: shape_of_engine_path(&engine_path),
         engine: engine_path,
         cwd: obj
             .get("cwd")
@@ -1173,6 +1196,71 @@ fn is_shape_engine_exe(root: &Path, exe: &str) -> bool {
     let root_path = normalize(root);
     exe_path.starts_with(&format!("{root_path}/components/shapes/"))
         || exe_path.starts_with(&format!("{root_path}/shapes/"))
+}
+
+/// config 的 `arch` 对应哪个形状引擎（上游 `inkling_family.ARCH` / `hy4_family.ARCH`）。
+///
+/// serve 与 Control 都按 `arch` 判断引擎种类，GUI 用同一张表把「exe 被写回成通用引擎」
+/// 的历史 config 改回它自己的引擎（用户 m02552：Inkling 的 exe 被洗成 `strata.exe`）。
+fn shape_of_arch(arch: &str) -> Option<&'static str> {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "inkling2_loop" => Some("inkling2"),
+        "hy4flash" => Some("hy4"),
+        _ => None,
+    }
+}
+
+/// 这份 config 跑的是哪个形状引擎（`inkling2` / `hy4`）；通用引擎返回 `None`。
+///
+/// 先看 `exe` 指向的引擎包目录，再退回 `arch`（`inkling2_loop` / `hy4flash`）——上游
+/// `serve/inkling_kind.py` 也是按 arch 认 Inkling；`exe` 被写回成 `strata.exe` 的历史 config
+/// 只有 arch 还能说明它要的是形状引擎（用户 m02552）。
+pub fn config_shape(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let exe = value.get("exe").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(shape) = shape_of_engine_path(Path::new(exe)) {
+        return Some(shape);
+    }
+    match reference_component_id(exe) {
+        Some(id) if id != ENGINE_COMPONENT_ID => {
+            return match id {
+                "strata-inkling" => Some("inkling2".to_string()),
+                "strata-hy4" => Some("hy4".to_string()),
+                _ => None,
+            }
+        }
+        _ => {}
+    }
+    value
+        .get("arch")
+        .and_then(|v| v.as_str())
+        .and_then(shape_of_arch)
+        .map(str::to_string)
+}
+
+/// 形状对应的引擎组件 id（上游 `inkling_family.COMPONENT` / `hy4_family.COMPONENT`）。
+fn shape_component(shape: &str) -> Option<&'static str> {
+    match shape {
+        "inkling2" => Some("strata-inkling"),
+        "hy4" => Some("strata-hy4"),
+        _ => None,
+    }
+}
+
+/// 引擎路径落在哪个形状目录下：`...\shapes\<形状>\engine\<包>\<exe>`（旧布局 `<根>\shapes\...` 同）。
+fn shape_of_engine_path(path: &Path) -> Option<String> {
+    let parts: Vec<String> = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy().to_string())
+        .collect();
+    let at = parts
+        .iter()
+        .rposition(|part| part.eq_ignore_ascii_case("shapes"))?;
+    parts
+        .get(at + 1)
+        .filter(|name| !name.is_empty() && !name.eq_ignore_ascii_case("engine"))
+        .cloned()
 }
 
 /// 按「这个 exe 原本是哪个引擎」重新解析：形状引擎（`strata-inkling.exe`）只在它自己的
@@ -4334,6 +4422,74 @@ mod tests {
             expected.to_string_lossy(),
             "config 没写回新路径：{raw}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 用户 m02552：Inkling 的 config 被参数弹窗写回成通用 `strata.exe` 之后，扫描要按 `arch`
+    /// （`inkling2_loop`）认出它跑的是形状引擎，把 exe 改回 `strata-inkling.exe` 并上报 `shape`。
+    #[test]
+    fn config_pointing_at_the_general_engine_is_healed_by_its_arch() {
+        let root = std::env::temp_dir().join(format!("llamacpp-gui-shape-heal-{}", now_ms()));
+        let _ = fs::remove_dir_all(&root);
+        let general = if cfg!(windows) { "strata.exe" } else { "strata" };
+        put_component(&root.join("engine"), "0.1.70", &host_platform(), general);
+        let shape_exe = if cfg!(windows) { "strata-inkling.exe" } else { "strata-inkling" };
+        let packages = root
+            .join("components")
+            .join("shapes")
+            .join("inkling2")
+            .join("engine");
+        put_shape_component(&packages, "strata-inkling", "0.1.71", shape_exe);
+        let shape_path = packages
+            .join(format!("0.1.71-{}-cuda", host_platform()))
+            .join(shape_exe);
+        let general_path = root
+            .join("engine")
+            .join(format!("0.1.70-{}-cuda", host_platform()))
+            .join(general);
+
+        let config = root.join("strata-inkling-2-mini-gsq-rco-iq3_s.json");
+        fs::write(
+            &config,
+            serde_json::json!({
+                "exe": general_path.to_string_lossy(),
+                "arch": "inkling2_loop",
+                "args": ["--native", "m.gguf"],
+                "model_name": "inkling-2-mini-gsq-rco-iq3_s"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let entry = parse_config(&config, None).expect("config 要能解析");
+        assert_eq!(entry.engine, shape_path, "按 arch 找回了形状引擎");
+        assert!(entry.engine_exists);
+        assert_eq!(entry.shape.as_deref(), Some("inkling2"));
+        assert_eq!(config_shape(&config).as_deref(), Some("inkling2"));
+        let raw = fs::read_to_string(&config).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            value["exe"].as_str().unwrap(),
+            shape_path.to_string_lossy(),
+            "config 没改回形状引擎：{raw}"
+        );
+
+        // 通用模型的 arch 不在表里：exe 保持不变，shape 为 None
+        let plain = root.join("strata-qwen.json");
+        fs::write(
+            &plain,
+            serde_json::json!({
+                "exe": general_path.to_string_lossy(),
+                "arch": "qwen3",
+                "args": ["--native", "q.bin"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let entry = parse_config(&plain, None).expect("config 要能解析");
+        assert_eq!(entry.engine, general_path);
+        assert!(entry.shape.is_none());
+        assert!(config_shape(&plain).is_none());
         let _ = fs::remove_dir_all(&root);
     }
 
